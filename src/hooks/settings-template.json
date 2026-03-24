@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "type": "command",
+        "command": "bash /path/to/post-mortem-evals/src/hooks/prompt-submit.sh"
+      }
+    ],
+    "PostToolUse": [
+      {
+        "type": "command",
+        "command": "bash /path/to/post-mortem-evals/src/hooks/tool-use.sh"
+      }
+    ],
+    "PostCompact": [
+      {
+        "type": "command",
+        "command": "bash /path/to/post-mortem-evals/src/hooks/compact.sh"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "type": "command",
+        "command": "bash /path/to/post-mortem-evals/src/hooks/session-end.sh"
+      }
+    ]
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(find /Users/mgsa/Code/post-mortem-evals/src -type f -name *.ts)",
+      "Bash(grep -E \"\\\\.ts$\")"
+    ]
+  }
+}
