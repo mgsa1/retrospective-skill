@@ -48,18 +48,18 @@ export async function refineEpisodeBoundaries(
     const nextEpisode = i < episodes.length - 1 ? episodes[i + 1] : null;
 
     const episodeSummary = episode.messages
-      .slice(0, 10) // Limit to first 10 messages to manage context
+      .slice(0, 20) // Show up to 20 messages for better boundary judgment
       .map((m, j) => {
         const role = m.type.toUpperCase();
-        const text = getMessageText(m).slice(0, 300);
+        const text = getMessageText(m).slice(0, 800);
         return `[${role} #${j}] ${text}`;
       })
       .join("\n");
 
     const nextSummary = nextEpisode
       ? nextEpisode.messages
-          .slice(0, 3)
-          .map((m) => `[${m.type.toUpperCase()}] ${getMessageText(m).slice(0, 200)}`)
+          .slice(0, 5)
+          .map((m) => `[${m.type.toUpperCase()}] ${getMessageText(m).slice(0, 500)}`)
           .join("\n")
       : "N/A";
 

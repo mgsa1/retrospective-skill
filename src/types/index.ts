@@ -51,6 +51,10 @@ export interface TranscriptMessage {
   type: "human" | "assistant" | "system";
   content: string | TranscriptContentBlock[];
   timestamp?: string;
+  uuid?: string;
+  cwd?: string;
+  gitBranch?: string;
+  isSidechain?: boolean;
 }
 
 export interface TranscriptContentBlock {
@@ -310,7 +314,17 @@ export interface PipelineConfig {
   project_slug: string;
   project_dir: string;
   output_dir: string;
+  target_dir: string; // actual project directory on disk
   session_id?: string; // for "session" mode
   max_counterfactual_episodes: number;
   model: string;
+}
+
+/**
+ * Project context loaded once and passed to evaluators.
+ */
+export interface ProjectContext {
+  claude_md?: string; // CLAUDE.md content if it exists
+  file_tree?: string; // summarized file tree
+  recent_git_log?: string; // recent git log summary
 }

@@ -12,6 +12,7 @@ import type {
 import {
   discoverConversations,
   loadConversation,
+  loadProjectContext,
 } from "./parser/index.js";
 import { segmentEpisodes } from "./segmenter/index.js";
 import { refineEpisodeBoundaries } from "./segmenter/llm-refine.js";
@@ -44,6 +45,14 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
   }
   console.log(`  Found ${conversations.length} conversation(s)\n`);
 
+  // Step 1b: Load project context
+  console.log("  Loading project context...");
+  const projectContext = await loadProjectContext(config.target_dir);
+  if (projectContext.claude_md) console.log("  Found CLAUDE.md");
+  if (projectContext.file_tree) console.log("  Loaded file tree");
+  if (projectContext.recent_git_log) console.log("  Loaded git log");
+  console.log("");
+
   // Step 2: Episode segmentation (heuristic pass)
   console.log("Step 2/6: Segmenting episodes (heuristic)...");
   let allEpisodes: Episode[] = [];
@@ -72,13 +81,23 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
 
     const shouldCounterfactual =
       counterfactualsGenerated < counterfactualBudget &&
-      (episode.retry_count >= 2 || episode.has_errors);
+      (episode.retry_count >= 1 || episode.has_errors);
+
+    // Find hook events for this episode's conversation
+    const conv = conversations.find(
+      (c) => c.session_id === episode.conversation_id
+    );
+    const hookEvents = conv?.hook_events ?? [];
 
     try {
       const evaluation = await evaluateEpisode(
         episode,
         config.model,
-        shouldCounterfactual
+        {
+          generateCounterfactuals: shouldCounterfactual,
+          projectContext,
+          hookEvents,
+        }
       );
       evaluations.push(evaluation);
 
@@ -206,7 +225,7 @@ if (projectDirIdx !== -1 && args[projectDirIdx + 1]) {
 }
 
 // Determine project slug from target directory
-const slug = targetDir.replace(/\//g, "-").replace(/^-/, "");
+const slug = targetDir.replace(/\//g, "-");
 const projectDir = join(homedir(), ".claude", "projects", slug);
 const outputDir = join(projectDir, "retrospective", "reports");
 
@@ -214,6 +233,7 @@ const config: PipelineConfig = {
   mode,
   project_slug: slug,
   project_dir: projectDir,
+  target_dir: targetDir,
   output_dir: outputDir,
   session_id: sessionId,
   max_counterfactual_episodes: 10,

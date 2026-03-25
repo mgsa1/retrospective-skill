@@ -65,7 +65,7 @@ export async function llmJsonCall<T>(
   const response = await callWithRetry(() =>
     anthropic.messages.create({
       model,
-      max_tokens: 4096,
+      max_tokens: 8192,
       system: systemPrompt,
       messages: [{ role: "user", content: userPrompt }],
     })
@@ -94,7 +94,7 @@ export async function llmTextCall(
   const response = await callWithRetry(() =>
     anthropic.messages.create({
       model,
-      max_tokens: 4096,
+      max_tokens: 8192,
       system: systemPrompt,
       messages: [{ role: "user", content: userPrompt }],
     })

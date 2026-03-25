@@ -66,7 +66,6 @@ function detectBoundaries(messages: TranscriptMessage[]): number[] {
     // Only human messages can start new episodes
     if (msg.type !== "human") continue;
 
-    // Check for topic shift signals
     const text = getMessageText(msg).toLowerCase();
     const prevText = getMessageText(prevMsg).toLowerCase();
 
@@ -76,20 +75,33 @@ function detectBoundaries(messages: TranscriptMessage[]): number[] {
       continue;
     }
 
-    // Large time gap (if timestamps available)
+    // Time gap (>2 min suggests context switch, >5 min is definitive)
     if (msg.timestamp && prevMsg.timestamp) {
       const gap =
         new Date(msg.timestamp).getTime() -
         new Date(prevMsg.timestamp).getTime();
-      if (gap > 5 * 60 * 1000) {
-        // 5 minute gap
+      if (gap > 2 * 60 * 1000) {
         boundaries.push(i);
         continue;
       }
     }
 
-    // Previous assistant message completed successfully (no errors, no retries pattern)
-    // and new human message introduces a new topic
+    // Slash command invocation is always a new episode
+    if (/^\/\w+/.test(text.trim()) || text.includes("<command-name>")) {
+      boundaries.push(i);
+      continue;
+    }
+
+    // Long assistant-only sequence followed by a human message
+    // (indicates the AI was working autonomously and user is re-engaging)
+    const assistantRunLength = countPrecedingAssistantMessages(messages, i);
+    if (assistantRunLength >= 5) {
+      boundaries.push(i);
+      continue;
+    }
+
+    // Previous assistant message completed successfully and new human message
+    // introduces a new topic
     if (prevMsg.type === "assistant" && looksLikeNewTask(text, prevText)) {
       boundaries.push(i);
       continue;
@@ -97,6 +109,21 @@ function detectBoundaries(messages: TranscriptMessage[]): number[] {
   }
 
   return boundaries;
+}
+
+/**
+ * Count consecutive assistant messages immediately preceding index i.
+ */
+function countPrecedingAssistantMessages(
+  messages: TranscriptMessage[],
+  i: number
+): number {
+  let count = 0;
+  for (let j = i - 1; j >= 0; j--) {
+    if (messages[j].type === "assistant") count++;
+    else break;
+  }
+  return count;
 }
 
 /**
@@ -149,14 +176,7 @@ function hasTransitionPhrase(text: string): boolean {
  * Heuristic: does this message look like a new task rather than a retry/follow-up?
  */
 function looksLikeNewTask(text: string, _prevText: string): boolean {
-  // New task indicators
-  const newTaskPatterns = [
-    /^(create|build|implement|add|write|set up|configure|install|deploy)/i,
-    /^(how do I|how can I|what is|can you|please|I need|I want)/i,
-    /^(refactor|rename|move|delete|remove|update|change|modify|fix)\s/i,
-  ];
-
-  // Retry/follow-up indicators (should NOT be a new episode)
+  // Retry/follow-up indicators (should NOT be a new episode) — check first
   const retryPatterns = [
     /^(that|this|it)\s+(didn't|doesn't|isn't|won't|still)/i,
     /^(no|nope|wrong|incorrect|not what)/i,
@@ -164,13 +184,25 @@ function looksLikeNewTask(text: string, _prevText: string): boolean {
     /^(actually|wait|hmm)/i,
     /still (broken|failing|not working)/i,
     /same (error|issue|problem|bug)/i,
+    /^(yes|yeah|yep|ok|okay|sure|go ahead|looks good|lgtm|perfect|great)/i,
   ];
 
   if (retryPatterns.some((p) => p.test(text))) return false;
+
+  // New task indicators
+  const newTaskPatterns = [
+    /^(create|build|implement|add|write|set up|configure|install|deploy)/i,
+    /^(how do I|how can I|what is|can you|please|I need|I want)/i,
+    /^(refactor|rename|move|delete|remove|update|change|modify|fix)\s/i,
+    /^(show me|tell me|explain|describe|list|find|search|look at)/i,
+    /^(run|test|check|verify|validate|lint|format)/i,
+    /^(let's|let me|we need|we should|time to|ready to)/i,
+  ];
+
   if (newTaskPatterns.some((p) => p.test(text))) return true;
 
-  // Long messages (> 200 chars) that start fresh are likely new tasks
-  if (text.length > 200) return true;
+  // Long messages (> 150 chars) that start fresh are likely new tasks
+  if (text.length > 150) return true;
 
   return false;
 }
@@ -180,12 +212,71 @@ function looksLikeNewTask(text: string, _prevText: string): boolean {
  */
 function inferTask(humanMessages: TranscriptMessage[]): string {
   if (humanMessages.length === 0) return "Unknown task";
-  const firstPrompt = getMessageText(humanMessages[0]);
-  // Truncate to first sentence or 150 chars
-  const firstSentence = firstPrompt.split(/[.!?\n]/)[0];
-  return firstSentence.length > 150
-    ? firstSentence.slice(0, 150) + "..."
+  let firstPrompt = getMessageText(humanMessages[0]);
+
+  // Strip command XML tags that wrap slash commands
+  const rawText = firstPrompt;
+  firstPrompt = firstPrompt
+    .replace(/<command-message>[\s\S]*?<\/command-message>\s*/g, "")
+    .replace(/<command-name>[\s\S]*?<\/command-name>\s*/g, "")
+    .replace(/<ide_opened_file>[\s\S]*?<\/ide_opened_file>\s*/g, "")
+    .replace(/<ide_selection[\s\S]*?<\/ide_selection>\s*/g, "")
+    .trim();
+
+  // If the prompt was purely a slash command, note it
+  if (!firstPrompt || firstPrompt.length < 5) {
+    const cmdMatch = rawText.match(/<command-name>\/?(\S+)<\/command-name>/);
+    if (cmdMatch) return `Slash command: /${cmdMatch[1]}`;
+    // Try first few human messages for context
+    for (let i = 1; i < Math.min(humanMessages.length, 3); i++) {
+      const text = cleanUserText(getMessageText(humanMessages[i]));
+      if (text.length > 10) {
+        firstPrompt = text;
+        break;
+      }
+    }
+  }
+
+  if (!firstPrompt || firstPrompt.length < 5) return "Unknown task";
+
+  // Strip common prefixes that aren't the actual task
+  firstPrompt = firstPrompt
+    .replace(/^User has answered your questions:\s*"?/i, "")
+    .replace(/^The user doesn't want to proceed.*$/i, "User rejected tool use")
+    .replace(/^\d+→/gm, "") // line number prefixes from file content
+    .trim();
+
+  // If it starts with file content (---\n or # heading), skip to actual text
+  if (/^(---|#\s)/.test(firstPrompt)) {
+    // Try subsequent human messages
+    for (let i = 1; i < Math.min(humanMessages.length, 3); i++) {
+      const text = cleanUserText(getMessageText(humanMessages[i]));
+      if (text.length > 10 && !/^(---|#\s|\d+→)/.test(text)) {
+        firstPrompt = text;
+        break;
+      }
+    }
+  }
+
+  // Truncate to first meaningful sentence or 200 chars
+  const firstSentence = firstPrompt.split(/[.!?\n]/)[0].trim();
+  return firstSentence.length > 200
+    ? firstSentence.slice(0, 200) + "..."
     : firstSentence || "Unknown task";
+}
+
+/**
+ * Clean user text by stripping system/IDE wrapper tags.
+ */
+function cleanUserText(text: string): string {
+  return text
+    .replace(/<command-message>[\s\S]*?<\/command-message>\s*/g, "")
+    .replace(/<command-name>[\s\S]*?<\/command-name>\s*/g, "")
+    .replace(/<ide_opened_file>[\s\S]*?<\/ide_opened_file>\s*/g, "")
+    .replace(/<ide_selection[\s\S]*?<\/ide_selection>\s*/g, "")
+    .replace(/^User has answered your questions:\s*"?/i, "")
+    .replace(/^\d+→/gm, "")
+    .trim();
 }
 
 /**
