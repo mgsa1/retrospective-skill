@@ -10,6 +10,8 @@ import {
   generateDocGaps,
   generateDecompositionMistakes,
   generateToolAntiPatterns,
+  generateMethodology,
+  generateGitCorrelation,
 } from "./sections.js";
 
 /**
@@ -21,11 +23,13 @@ export function generateReport(
 ): RetrospectiveReport {
   const sections: ReportSection[] = [
     generateExecutiveSummary(results),
+    generateMethodology(results),
     generateMissingContextTemplates(results),
     generateRepairRewritePatterns(results),
     generateDocGaps(results),
     generateDecompositionMistakes(results),
     generateToolAntiPatterns(results),
+    generateGitCorrelation(results),
   ];
 
   return {

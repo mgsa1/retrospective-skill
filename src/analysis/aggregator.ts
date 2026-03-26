@@ -7,22 +7,37 @@ import type {
   DetectedPattern,
   Episode,
   EpisodeEvaluation,
+  GitCorrelationSummary,
+  HookCoverageInfo,
   Observation,
   SessionHealthScore,
 } from "../types/index.js";
 
 /**
  * Aggregate evaluations across episodes into cross-conversation results.
+ * Skill invocation episodes are excluded from the main analysis.
  */
 export function aggregateResults(
   episodes: Episode[],
-  evaluations: EpisodeEvaluation[]
+  evaluations: EpisodeEvaluation[],
+  hookCoverage: HookCoverageInfo,
+  gitCorrelation?: GitCorrelationSummary
 ): AggregatedResults {
-  const evalMap = new Map(evaluations.map((e) => [e.episode_id, e]));
+  // Partition: exclude skill invocation episodes from main analysis
+  const skillEpisodeIds = new Set(
+    episodes
+      .filter((ep) => ep.heuristic_flags.includes("skill_invocation"))
+      .map((ep) => ep.id)
+  );
+  const devEpisodes = episodes.filter((ep) => !skillEpisodeIds.has(ep.id));
+  const devEvaluations = evaluations.filter((e) => !skillEpisodeIds.has(e.episode_id));
+  const skillEpisodesExcluded = skillEpisodeIds.size;
 
-  // Group by conversation
+  const evalMap = new Map(devEvaluations.map((e) => [e.episode_id, e]));
+
+  // Group by conversation (dev episodes only)
   const byConversation = new Map<string, EpisodeEvaluation[]>();
-  for (const evaluation of evaluations) {
+  for (const evaluation of devEvaluations) {
     const list = byConversation.get(evaluation.conversation_id) ?? [];
     list.push(evaluation);
     byConversation.set(evaluation.conversation_id, list);
@@ -36,7 +51,7 @@ export function aggregateResults(
       evals.reduce((sum, e) => sum + e.outcome_quality, 0) / evals.length;
     const totalRetries = evals.reduce((sum, e) => sum + e.retry_count, 0);
     const failureEpisodes = evals.filter((e) => e.outcome_quality <= 3).length;
-    const frustrationSignals = episodes
+    const frustrationSignals = devEpisodes
       .filter((ep) => ep.conversation_id === sessionId)
       .reduce(
         (sum, ep) =>
@@ -47,7 +62,7 @@ export function aggregateResults(
       (sum, e) => sum + e.zero_info_retry_count,
       0
     );
-    const compactionEvents = episodes
+    const compactionEvents = devEpisodes
       .filter((ep) => ep.conversation_id === sessionId)
       .reduce(
         (sum, ep) =>
@@ -81,15 +96,18 @@ export function aggregateResults(
     });
   }
 
-  const patterns = detectPatterns(evaluations, episodes);
-  const aggregateMetrics = computeAggregateMetrics(evaluations);
+  const patterns = detectPatterns(devEvaluations, devEpisodes);
+  const aggregateMetrics = computeAggregateMetrics(devEvaluations);
 
   return {
     conversations,
-    evaluations,
+    evaluations: devEvaluations,
     patterns,
     session_health_scores: healthScores,
     aggregate_metrics: aggregateMetrics,
+    hook_coverage: hookCoverage,
+    git_correlation: gitCorrelation,
+    skill_episodes_excluded: skillEpisodesExcluded,
   };
 }
 

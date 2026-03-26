@@ -18,7 +18,10 @@ import { segmentEpisodes } from "./segmenter/index.js";
 import { refineEpisodeBoundaries } from "./segmenter/llm-refine.js";
 import { evaluateEpisode } from "./evaluator/index.js";
 import { aggregateResults } from "./analysis/aggregator.js";
+import { assessHookCoverage } from "./analysis/hook-awareness.js";
+import { correlateGitHistory } from "./analysis/git-correlation.js";
 import { generateReport, renderReport } from "./report/index.js";
+import { renderHtmlReport } from "./report/html.js";
 import {
   loadCalibrationSet,
   saveCalibrationSet,
@@ -144,7 +147,7 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
 
   // Step 1: Discover and load conversations
   await updateStatus("loading", "Discovering conversations...");
-  console.log("Step 1/6: Loading conversations...");
+  console.log("Step 1/8: Loading conversations...");
   const conversations = await loadConversations(config);
 
   if (conversations.length === 0) {
@@ -168,30 +171,53 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
   if (projectContext.recent_git_log) console.log("  Loaded git log");
   console.log("");
 
+  // Step 1c: Assess hook coverage
+  const hookCoverage = assessHookCoverage(conversations);
+  console.log(`  Hook coverage: ${hookCoverage.coverage} (${hookCoverage.sessions_with_hooks}/${conversations.length} sessions with hooks)`);
+  if (hookCoverage.coverage !== "full") {
+    console.log(`  ⚠ ${hookCoverage.description}`);
+  }
+  console.log("");
+
   // Step 2: Episode segmentation (heuristic pass)
   await updateStatus("segmenting", `Segmenting ${conversations.length} conversation(s)...`);
-  console.log("Step 2/6: Segmenting episodes (heuristic)...");
+  console.log("Step 2/8: Segmenting episodes (heuristic)...");
   let allEpisodes: Episode[] = [];
   for (const conv of conversations) {
     const episodes = segmentEpisodes(conv);
     allEpisodes.push(...episodes);
   }
-  console.log(`  Identified ${allEpisodes.length} episode(s)\n`);
+  const skillEpisodeCount = allEpisodes.filter(
+    (ep) => ep.heuristic_flags.includes("skill_invocation")
+  ).length;
+  console.log(`  Identified ${allEpisodes.length} episode(s) (${skillEpisodeCount} skill invocations will be excluded from analysis)\n`);
 
-  // Step 3: Episode refinement (LLM pass)
-  await updateStatus("refining", `Refining ${allEpisodes.length} episode boundaries (LLM)...`);
-  console.log("Step 3/6: Refining episode boundaries (LLM)...");
-  allEpisodes = await refineEpisodeBoundaries(allEpisodes, config.model);
-  console.log(`  Refined to ${allEpisodes.length} episode(s)\n`);
+  // Step 3: Episode refinement (LLM pass — dev episodes only)
+  const devEpisodesForRefinement = allEpisodes.filter(
+    (ep) => !ep.heuristic_flags.includes("skill_invocation")
+  );
+  const skillEpisodesKept = allEpisodes.filter(
+    (ep) => ep.heuristic_flags.includes("skill_invocation")
+  );
+  await updateStatus("refining", `Refining ${devEpisodesForRefinement.length} episode boundaries (LLM)...`);
+  console.log("Step 3/8: Refining episode boundaries (LLM)...");
+  const refinedDev = await refineEpisodeBoundaries(devEpisodesForRefinement, config.model);
+  allEpisodes = [...refinedDev, ...skillEpisodesKept];
+  console.log(`  Refined to ${refinedDev.length} dev episode(s)\n`);
 
-  // Step 4: Per-episode evaluation (parallel, max 5 concurrent)
-  console.log("Step 4/6: Evaluating episodes...");
+  // Step 4: Per-episode evaluation (parallel, max 5 concurrent — dev episodes only)
+  console.log("Step 4/8: Evaluating episodes...");
   const limit = pLimit(5);
   const counterfactualBudget = config.max_counterfactual_episodes;
 
+  // Only evaluate dev episodes
+  const episodesToEvaluate = allEpisodes.filter(
+    (ep) => !ep.heuristic_flags.includes("skill_invocation")
+  );
+
   // Pre-select which episodes get counterfactuals (prioritize high-retry/error episodes)
   const counterfactualEpisodeIds = new Set(
-    allEpisodes
+    episodesToEvaluate
       .filter((ep) => ep.retry_count >= 1 || ep.has_errors)
       .slice(0, counterfactualBudget)
       .map((ep) => ep.id)
@@ -199,7 +225,7 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
 
   let completed = 0;
   const evaluationResults = await Promise.all(
-    allEpisodes.map((episode, i) =>
+    episodesToEvaluate.map((episode) =>
       limit(async (): Promise<EpisodeEvaluation | null> => {
         const conv = conversations.find(
           (c) => c.session_id === episode.conversation_id
@@ -220,16 +246,16 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
           await checkpointEvaluation(config.output_dir, evaluation);
 
           completed++;
-          await updateStatus("evaluating", `${completed}/${allEpisodes.length} episodes`);
+          await updateStatus("evaluating", `${completed}/${episodesToEvaluate.length} episodes`);
           console.log(
-            `  [${completed}/${allEpisodes.length}] ${episode.id}: ${episode.inferred_task.slice(0, 60)}`
+            `  [${completed}/${episodesToEvaluate.length}] ${episode.id}: ${episode.inferred_task.slice(0, 60)}`
           );
 
           return evaluation;
         } catch (err) {
           completed++;
-          await updateStatus("evaluating", `${completed}/${allEpisodes.length} episodes`);
-          console.error(`  ⚠ [${completed}/${allEpisodes.length}] Failed to evaluate ${episode.id}: ${err}`);
+          await updateStatus("evaluating", `${completed}/${episodesToEvaluate.length} episodes`);
+          console.error(`  ⚠ [${completed}/${episodesToEvaluate.length}] Failed to evaluate ${episode.id}: ${err}`);
           return null;
         }
       })
@@ -240,27 +266,55 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
     (e): e is EpisodeEvaluation => e !== null
   );
   console.log(
-    `  Evaluated ${evaluations.length}/${allEpisodes.length} episodes\n`
+    `  Evaluated ${evaluations.length}/${episodesToEvaluate.length} episodes\n`
   );
 
-  // Step 5: Aggregation
-  await updateStatus("aggregating", "Cross-episode pattern detection...");
-  console.log("Step 5/6: Aggregating results...");
-  const aggregated = aggregateResults(allEpisodes, evaluations);
+  // Step 5: Git correlation
+  await updateStatus("git-correlation", "Correlating episodes with git history...");
+  console.log("Step 5/8: Correlating with git history...");
+  const gitCorrelation = await correlateGitHistory(allEpisodes, config.target_dir);
   console.log(
-    `  ${aggregated.patterns.length} pattern(s) detected\n`
+    `  ${gitCorrelation.total_commits_correlated} commit(s) correlated across ${gitCorrelation.episodes_with_commits} episode(s)`
   );
+  if (gitCorrelation.episodes_with_reverts > 0) {
+    console.log(
+      `  ⚠ ${gitCorrelation.episodes_with_reverts} episode(s) had commits that were later reverted`
+    );
+  }
+  console.log("");
 
-  // Step 6: Report generation
+  // Step 6: Aggregation
+  await updateStatus("aggregating", "Cross-episode pattern detection...");
+  console.log("Step 6/8: Aggregating results...");
+  const aggregated = aggregateResults(allEpisodes, evaluations, hookCoverage, gitCorrelation);
+  console.log(
+    `  ${aggregated.patterns.length} pattern(s) detected`
+  );
+  if (aggregated.skill_episodes_excluded > 0) {
+    console.log(
+      `  ${aggregated.skill_episodes_excluded} skill invocation episode(s) excluded from analysis`
+    );
+  }
+  console.log("");
+
+  // Step 7: Report generation
   await updateStatus("reporting", "Generating final report...");
-  console.log("Step 6/6: Generating report...");
+  console.log("Step 7/8: Generating report...");
   const report = generateReport(aggregated, config.mode);
   const reportMd = renderReport(report);
 
-  // Save report
+  // Save markdown report
   const reportPath = join(config.output_dir, "retrospective-report.md");
   await safeWrite(reportPath, reportMd);
-  console.log(`  Report saved to: ${reportPath}\n`);
+  console.log(`  Markdown report: ${reportPath}`);
+
+  // Step 8: HTML report with clickable episode extracts
+  await updateStatus("html-report", "Generating interactive HTML report...");
+  console.log("Step 8/8: Generating HTML report...");
+  const reportHtml = renderHtmlReport(report, aggregated, allEpisodes);
+  const htmlPath = join(config.output_dir, "retrospective-report.html");
+  await safeWrite(htmlPath, reportHtml);
+  console.log(`  HTML report: ${htmlPath}\n`);
 
   // Save aggregated data
   const dataPath = join(config.output_dir, "retrospective-data.json");

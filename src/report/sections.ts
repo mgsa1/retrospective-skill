@@ -1,4 +1,5 @@
 import type { AggregatedResults, ReportSection } from "../types/index.js";
+import { getAnalysisCapabilities } from "../analysis/hook-awareness.js";
 
 /**
  * Section 6 (placed first): Executive summary with top behavior changes.
@@ -23,11 +24,22 @@ export function generateExecutiveSummary(
     .map((p, i) => `${i + 1}. **${p.pattern_type.replace(/_/g, " ")}** — ${p.description}`)
     .join("\n");
 
+  const skillNote = results.skill_episodes_excluded > 0
+    ? `\n**Skill episodes excluded:** ${results.skill_episodes_excluded} (slash commands filtered from analysis)`
+    : "";
+
+  const gitNote = results.git_correlation
+    ? `\n**Commits correlated:** ${results.git_correlation.total_commits_correlated} across ${results.git_correlation.episodes_with_commits} episodes` +
+      (results.git_correlation.episodes_with_reverts > 0
+        ? ` (${results.git_correlation.episodes_with_reverts} reverted)`
+        : "")
+    : "";
+
   const content = `**Sessions analyzed:** ${metrics.total_sessions}
-**Episodes identified:** ${metrics.total_episodes}
+**Episodes identified:** ${metrics.total_episodes}${skillNote}
 **Average outcome quality:** ${metrics.avg_outcome_quality}/5
 **Average session health:** ${avgHealth}/100
-**Zero-information retry rate:** ${Math.round(metrics.zero_info_retry_rate * 100)}%
+**Zero-information retry rate:** ${Math.round(metrics.zero_info_retry_rate * 100)}%${gitNote}
 
 ### Top 3 Behavior Changes (Highest Projected Impact)
 
@@ -330,6 +342,150 @@ export function generateToolAntiPatterns(
   }
 
   return { title: "Tool Workflow Anti-Patterns", content: lines.join("\n") };
+}
+
+/**
+ * Section 7: Methodology and data availability.
+ */
+export function generateMethodology(
+  results: AggregatedResults
+): ReportSection {
+  const { hook_coverage } = results;
+  const capabilities = getAnalysisCapabilities(hook_coverage.coverage);
+
+  const lines: string[] = [];
+
+  lines.push(`### Data Sources`);
+  lines.push("");
+  lines.push(`- **Transcripts:** JSONL conversation transcripts parsed for episode segmentation and evaluation`);
+  lines.push(`- **Hook data:** ${hook_coverage.coverage === "absent" ? "Not available" : hook_coverage.coverage === "full" ? "Full coverage" : "Partial coverage"} — ${hook_coverage.description}`);
+  lines.push(`- **Git history:** ${results.git_correlation ? `${results.git_correlation.total_commits_correlated} commits correlated` : "Not available"}`);
+  lines.push("");
+
+  if (hook_coverage.coverage !== "full") {
+    lines.push(`### Analysis Limitations`);
+    lines.push("");
+    lines.push(capabilities.caveat);
+    lines.push("");
+
+    if (hook_coverage.coverage === "absent") {
+      lines.push("**Impact on findings:**");
+      lines.push("- Execution context gaps (tool timing, error rates) are inferred from transcript content, not observed");
+      lines.push("- Context compaction events are detected heuristically, not from actual compaction hook data");
+      lines.push("- Confidence in execution context findings should be treated as **low**");
+      lines.push("");
+    }
+  }
+
+  if (results.skill_episodes_excluded > 0) {
+    lines.push(`### Filtering`);
+    lines.push("");
+    lines.push(
+      `${results.skill_episodes_excluded} episode(s) were identified as skill/slash-command invocations ` +
+      `and excluded from the development workflow analysis. These represent tool usage patterns ` +
+      `(e.g., /plan-eng-review, /gstack-upgrade) that are distinct from coding workflow quality.`
+    );
+    lines.push("");
+  }
+
+  lines.push("### Pipeline");
+  lines.push("");
+  lines.push("1. Transcript parsing and conversation discovery");
+  lines.push("2. Heuristic episode segmentation (topic shifts, time gaps, slash commands)");
+  lines.push("3. LLM-powered boundary refinement (merge/split decisions)");
+  lines.push("4. Per-episode LLM evaluation (context gaps, failure modes, observations)");
+  lines.push("5. Git history correlation (commit ↔ episode time window matching)");
+  lines.push("6. Cross-episode aggregation and pattern detection");
+  lines.push("7. Report generation");
+
+  return { title: "Methodology", content: lines.join("\n") };
+}
+
+/**
+ * Section 8: Git correlation findings.
+ */
+export function generateGitCorrelation(
+  results: AggregatedResults
+): ReportSection {
+  const git = results.git_correlation;
+
+  if (!git || git.correlations.length === 0) {
+    return {
+      title: "Git Correlation",
+      content: "No git commits could be correlated with analyzed episodes. " +
+        "This may mean the project had no commits during the analyzed sessions, " +
+        "or episode timestamps could not be matched to commit timestamps.",
+    };
+  }
+
+  const lines: string[] = [];
+
+  lines.push(
+    `**${git.total_commits_correlated}** commits correlated across ` +
+    `**${git.episodes_with_commits}** episodes.`
+  );
+  lines.push("");
+
+  if (git.episodes_with_reverts > 0) {
+    const revertPct = Math.round(git.revert_rate * 100);
+    lines.push(
+      `### Reverted Work (${git.episodes_with_reverts} episodes, ${revertPct}% revert rate)`
+    );
+    lines.push("");
+    lines.push(
+      "These episodes produced commits that were later reverted — " +
+      "a strong signal of workflow breakdown:"
+    );
+    lines.push("");
+
+    const reverted = git.correlations.filter((c) => c.was_reverted);
+    for (const corr of reverted.slice(0, 10)) {
+      const commitMsgs = [...corr.commits_during, ...corr.commits_after]
+        .map((c) => `\`${c.short_hash}\` ${sanitizeForReport(c.message)}`)
+        .join(", ");
+      lines.push(`- **Episode ${corr.episode_id}**: ${commitMsgs}`);
+      if (corr.revert_commit) {
+        lines.push(
+          `  - Reverted by: \`${corr.revert_commit.short_hash}\` ${sanitizeForReport(corr.revert_commit.message)}`
+        );
+      }
+    }
+    lines.push("");
+  }
+
+  // Show episodes with most commits (high-activity episodes)
+  const byCommitCount = [...git.correlations]
+    .map((c) => ({
+      ...c,
+      totalCommits: c.commits_during.length + c.commits_after.length,
+    }))
+    .sort((a, b) => b.totalCommits - a.totalCommits);
+
+  if (byCommitCount.length > 0) {
+    lines.push("### High-Activity Episodes");
+    lines.push("");
+
+    for (const corr of byCommitCount.slice(0, 5)) {
+      const durStr = corr.commits_during.length > 0
+        ? `${corr.commits_during.length} during`
+        : "";
+      const afterStr = corr.commits_after.length > 0
+        ? `${corr.commits_after.length} after`
+        : "";
+      const parts = [durStr, afterStr].filter(Boolean).join(", ");
+      const files = new Set(
+        [...corr.commits_during, ...corr.commits_after].flatMap(
+          (c) => c.files_changed
+        )
+      );
+      lines.push(
+        `- **Episode ${corr.episode_id}**: ${corr.totalCommits} commits (${parts}) touching ${files.size} files`
+      );
+    }
+    lines.push("");
+  }
+
+  return { title: "Git Correlation", content: lines.join("\n") };
 }
 
 /**

@@ -31,9 +31,15 @@ export function segmentEpisodes(
     const hasErrors = segment.messages.some(hasToolError);
     const flags = detectFlags(segment.messages, retryCount);
 
+    // Tag skill invocations
+    if (humanMessages.length > 0 && isSkillInvocation(getMessageText(humanMessages[0]))) {
+      flags.push("skill_invocation");
+    }
+
     return {
       id: `${conversation.session_id}-ep${i}`,
       conversation_id: conversation.session_id,
+      transcript_path: conversation.transcript_path,
       start_index: segment.startIndex,
       end_index: segment.endIndex,
       messages: segment.messages,
@@ -41,7 +47,7 @@ export function segmentEpisodes(
       retry_count: retryCount,
       has_errors: hasErrors,
       tool_calls: [...new Set(toolCalls)],
-      heuristic_flags: flags,
+      heuristic_flags: [...new Set(flags)],
     };
   });
 }
@@ -383,6 +389,20 @@ function hasErrorOutput(text: string): boolean {
     /Error:/.test(text) ||
     /```[\s\S]*error/i.test(text) // code block with error
   );
+}
+
+/**
+ * Detect if a message is a skill/slash-command invocation.
+ * These are tool usage episodes, not development workflow episodes.
+ */
+function isSkillInvocation(text: string): boolean {
+  // Slash command at start of message
+  if (/^\/\w+/.test(text.trim())) return true;
+  // XML-wrapped command name tag
+  if (text.includes("<command-name>")) return true;
+  // Common skill invocation patterns
+  if (/<command-message>/.test(text)) return true;
+  return false;
 }
 
 function isZeroInfoRetry(text: string): boolean {

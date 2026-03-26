@@ -84,6 +84,7 @@ export interface ParsedConversation {
 export interface Episode {
   id: string;
   conversation_id: string;
+  transcript_path: string; // absolute path to source JSONL
   start_index: number; // message index in conversation
   end_index: number;
   messages: TranscriptMessage[];
@@ -103,7 +104,8 @@ export type HeuristicFlag =
   | "broad_task"
   | "frustration_signal"
   | "context_pressure"
-  | "zero_info_retry";
+  | "zero_info_retry"
+  | "skill_invocation";
 
 // ============================================================
 // Context quality types
@@ -221,6 +223,9 @@ export interface AggregatedResults {
   patterns: DetectedPattern[];
   session_health_scores: SessionHealthScore[];
   aggregate_metrics: AggregateMetrics;
+  hook_coverage: HookCoverageInfo;
+  git_correlation?: GitCorrelationSummary;
+  skill_episodes_excluded: number;
 }
 
 export interface ConversationSummary {
@@ -301,6 +306,49 @@ export interface RetrospectiveReport {
   generated_at: string;
   mode: "full" | "session" | "last";
   sections: ReportSection[];
+}
+
+// ============================================================
+// Hook awareness
+// ============================================================
+
+export type HookCoverage = "full" | "partial" | "absent";
+
+export interface HookCoverageInfo {
+  coverage: HookCoverage;
+  sessions_with_hooks: number;
+  sessions_without_hooks: number;
+  first_hook_timestamp?: string;
+  first_session_timestamp?: string;
+  description: string; // human-readable explanation
+}
+
+// ============================================================
+// Git correlation
+// ============================================================
+
+export interface GitCommitInfo {
+  hash: string;
+  short_hash: string;
+  message: string;
+  timestamp: string;
+  files_changed: string[];
+}
+
+export interface GitCorrelation {
+  episode_id: string;
+  commits_during: GitCommitInfo[]; // commits made during the episode's time window
+  commits_after: GitCommitInfo[]; // commits shortly after the episode ended
+  was_reverted: boolean; // any of the correlated commits later reverted
+  revert_commit?: GitCommitInfo;
+}
+
+export interface GitCorrelationSummary {
+  total_commits_correlated: number;
+  episodes_with_commits: number;
+  episodes_with_reverts: number;
+  revert_rate: number; // reverted episodes / episodes with commits
+  correlations: GitCorrelation[];
 }
 
 // ============================================================
