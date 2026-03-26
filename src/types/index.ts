@@ -366,6 +366,9 @@ export interface PipelineConfig {
   session_id?: string; // for "session" mode
   max_counterfactual_episodes: number;
   model: string;
+  refine: boolean; // LLM boundary refinement (opt-in, saves ~$1.80)
+  sample_rate: number; // 0-1, fraction of clean episodes to evaluate (1 = all)
+  reuse_checkpoints: boolean; // skip episodes with existing checkpoint files
 }
 
 /**

@@ -7,6 +7,7 @@ import type {
   AnalysisMode,
   Episode,
   EpisodeEvaluation,
+  HookEvent,
   PipelineConfig,
 } from "./types/index.js";
 import {
@@ -16,7 +17,12 @@ import {
 } from "./parser/index.js";
 import { segmentEpisodes } from "./segmenter/index.js";
 import { refineEpisodeBoundaries } from "./segmenter/llm-refine.js";
-import { evaluateEpisode } from "./evaluator/index.js";
+import {
+  evaluateEpisode,
+  evaluateEpisodeBatch,
+  BATCH_MAX_MESSAGES,
+  BATCH_SIZE,
+} from "./evaluator/index.js";
 import { aggregateResults } from "./analysis/aggregator.js";
 import { assessHookCoverage } from "./analysis/hook-awareness.js";
 import { correlateGitHistory } from "./analysis/git-correlation.js";
@@ -192,28 +198,68 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
   ).length;
   console.log(`  Identified ${allEpisodes.length} episode(s) (${skillEpisodeCount} skill invocations will be excluded from analysis)\n`);
 
-  // Step 3: Episode refinement (LLM pass — dev episodes only)
+  // Step 3: Episode refinement (LLM pass — opt-in via --refine)
   const devEpisodesForRefinement = allEpisodes.filter(
     (ep) => !ep.heuristic_flags.includes("skill_invocation")
   );
   const skillEpisodesKept = allEpisodes.filter(
     (ep) => ep.heuristic_flags.includes("skill_invocation")
   );
-  await updateStatus("refining", `Refining ${devEpisodesForRefinement.length} episode boundaries (LLM)...`);
-  console.log("Step 3/8: Refining episode boundaries (LLM)...");
-  const refinedDev = await refineEpisodeBoundaries(devEpisodesForRefinement, config.model);
-  allEpisodes = [...refinedDev, ...skillEpisodesKept];
-  console.log(`  Refined to ${refinedDev.length} dev episode(s)\n`);
+  if (config.refine) {
+    await updateStatus("refining", `Refining ${devEpisodesForRefinement.length} episode boundaries (LLM)...`);
+    console.log("Step 3/8: Refining episode boundaries (LLM)...");
+    const refinedDev = await refineEpisodeBoundaries(devEpisodesForRefinement, config.model);
+    allEpisodes = [...refinedDev, ...skillEpisodesKept];
+    console.log(`  Refined to ${refinedDev.length} dev episode(s)\n`);
+  } else {
+    console.log("Step 3/8: Skipping LLM refinement (use --refine to enable)\n");
+    allEpisodes = [...devEpisodesForRefinement, ...skillEpisodesKept];
+  }
 
-  // Step 4: Per-episode evaluation (parallel, max 5 concurrent — dev episodes only)
+  // Step 4: Per-episode evaluation
   console.log("Step 4/8: Evaluating episodes...");
   const limit = pLimit(5);
   const counterfactualBudget = config.max_counterfactual_episodes;
 
   // Only evaluate dev episodes
-  const episodesToEvaluate = allEpisodes.filter(
+  let episodesToEvaluate = allEpisodes.filter(
     (ep) => !ep.heuristic_flags.includes("skill_invocation")
   );
+
+  // Sampling: evaluate all flagged episodes + a sample of clean ones
+  if (config.sample_rate < 1) {
+    const flagged = episodesToEvaluate.filter((ep) => ep.heuristic_flags.length > 0);
+    const clean = episodesToEvaluate.filter((ep) => ep.heuristic_flags.length === 0);
+    const sampleCount = Math.max(1, Math.round(clean.length * config.sample_rate));
+    // Deterministic shuffle via sort on id hash
+    const sampled = [...clean]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .slice(0, sampleCount);
+    episodesToEvaluate = [...flagged, ...sampled];
+    console.log(
+      `  Sampling: ${flagged.length} flagged + ${sampled.length}/${clean.length} clean episodes (--sample ${config.sample_rate})`
+    );
+  }
+
+  // Checkpoint reuse: load existing evaluations, skip re-evaluation
+  const cachedEvaluations: EpisodeEvaluation[] = [];
+  if (config.reuse_checkpoints) {
+    const toEvaluateFiltered: Episode[] = [];
+    for (const episode of episodesToEvaluate) {
+      const cached = await loadCheckpoint(config.output_dir, episode.id);
+      if (cached) {
+        cachedEvaluations.push(cached);
+      } else {
+        toEvaluateFiltered.push(episode);
+      }
+    }
+    if (cachedEvaluations.length > 0) {
+      console.log(
+        `  Reusing ${cachedEvaluations.length} cached checkpoint(s) (use --no-cache to force re-evaluation)`
+      );
+    }
+    episodesToEvaluate = toEvaluateFiltered;
+  }
 
   // Pre-select which episodes get counterfactuals (prioritize high-retry/error episodes)
   const counterfactualEpisodeIds = new Set(
@@ -223,14 +269,72 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
       .map((ep) => ep.id)
   );
 
+  // Partition into batched (small) and individual (large) episodes
+  const smallEpisodes = episodesToEvaluate.filter(
+    (ep) => ep.messages.length <= BATCH_MAX_MESSAGES && !counterfactualEpisodeIds.has(ep.id)
+  );
+  const largeEpisodes = episodesToEvaluate.filter(
+    (ep) => ep.messages.length > BATCH_MAX_MESSAGES || counterfactualEpisodeIds.has(ep.id)
+  );
+
+  // Build batches of small episodes
+  const batches: Episode[][] = [];
+  for (let i = 0; i < smallEpisodes.length; i += BATCH_SIZE) {
+    batches.push(smallEpisodes.slice(i, i + BATCH_SIZE));
+  }
+
+  const totalJobs = batches.length + largeEpisodes.length;
+  const totalEpisodes = episodesToEvaluate.length;
+  if (batches.length > 0) {
+    console.log(
+      `  ${smallEpisodes.length} small episodes batched into ${batches.length} API call(s), ${largeEpisodes.length} individual call(s)`
+    );
+  }
+
+  // Build hook events lookup
+  const hookEventsMap = new Map<string, HookEvent[]>();
+  for (const conv of conversations) {
+    hookEventsMap.set(conv.session_id, conv.hook_events);
+  }
+
   let completed = 0;
-  const evaluationResults = await Promise.all(
-    episodesToEvaluate.map((episode) =>
+  const newEvaluations: EpisodeEvaluation[] = [];
+
+  // Evaluate batches
+  const batchResults = await Promise.all(
+    batches.map((batch) =>
+      limit(async (): Promise<EpisodeEvaluation[]> => {
+        try {
+          const results = await evaluateEpisodeBatch(batch, config.model, {
+            projectContext,
+            hookEvents: hookEventsMap,
+          });
+          for (const evaluation of results) {
+            await checkpointEvaluation(config.output_dir, evaluation);
+          }
+          completed++;
+          await updateStatus("evaluating", `${completed}/${totalJobs} jobs (${newEvaluations.length + results.length + cachedEvaluations.length}/${totalEpisodes + cachedEvaluations.length} episodes)`);
+          console.log(
+            `  [batch ${completed}/${totalJobs}] ${batch.map((e) => e.id).join(", ")}`
+          );
+          return results;
+        } catch (err) {
+          completed++;
+          console.error(`  ⚠ [batch] Failed: ${err}`);
+          return [];
+        }
+      })
+    )
+  );
+  for (const results of batchResults) {
+    newEvaluations.push(...results);
+  }
+
+  // Evaluate large episodes individually
+  const individualResults = await Promise.all(
+    largeEpisodes.map((episode) =>
       limit(async (): Promise<EpisodeEvaluation | null> => {
-        const conv = conversations.find(
-          (c) => c.session_id === episode.conversation_id
-        );
-        const hookEvents = conv?.hook_events ?? [];
+        const hookEvents = hookEventsMap.get(episode.conversation_id) ?? [];
 
         try {
           const evaluation = await evaluateEpisode(
@@ -246,27 +350,29 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
           await checkpointEvaluation(config.output_dir, evaluation);
 
           completed++;
-          await updateStatus("evaluating", `${completed}/${episodesToEvaluate.length} episodes`);
+          await updateStatus("evaluating", `${completed}/${totalJobs} jobs`);
           console.log(
-            `  [${completed}/${episodesToEvaluate.length}] ${episode.id}: ${episode.inferred_task.slice(0, 60)}`
+            `  [${completed}/${totalJobs}] ${episode.id}: ${episode.inferred_task.slice(0, 60)}`
           );
 
           return evaluation;
         } catch (err) {
           completed++;
-          await updateStatus("evaluating", `${completed}/${episodesToEvaluate.length} episodes`);
-          console.error(`  ⚠ [${completed}/${episodesToEvaluate.length}] Failed to evaluate ${episode.id}: ${err}`);
+          await updateStatus("evaluating", `${completed}/${totalJobs} jobs`);
+          console.error(`  ⚠ [${completed}/${totalJobs}] Failed to evaluate ${episode.id}: ${err}`);
           return null;
         }
       })
     )
   );
+  for (const result of individualResults) {
+    if (result) newEvaluations.push(result);
+  }
 
-  const evaluations = evaluationResults.filter(
-    (e): e is EpisodeEvaluation => e !== null
-  );
+  const evaluations = [...cachedEvaluations, ...newEvaluations];
+  const apiCalls = totalJobs;
   console.log(
-    `  Evaluated ${evaluations.length}/${episodesToEvaluate.length} episodes\n`
+    `  ${evaluations.length} total evaluations (${newEvaluations.length} new via ${apiCalls} API call(s), ${cachedEvaluations.length} cached)\n`
   );
 
   // Step 5: Git correlation
@@ -377,6 +483,19 @@ async function loadConversations(config: PipelineConfig) {
   return discoverConversations(config.project_dir);
 }
 
+async function loadCheckpoint(
+  outputDir: string,
+  episodeId: string
+): Promise<EpisodeEvaluation | null> {
+  try {
+    const filePath = join(outputDir, "checkpoints", `${episodeId}.json`);
+    const content = await readFile(filePath, "utf-8");
+    return JSON.parse(content) as EpisodeEvaluation;
+  } catch {
+    return null;
+  }
+}
+
 async function checkpointEvaluation(
   outputDir: string,
   evaluation: EpisodeEvaluation
@@ -407,19 +526,37 @@ async function safeWrite(path: string, content: string): Promise<void> {
 const args = process.argv.slice(2);
 const mode = (args[0] as AnalysisMode) || "full";
 
-// Parse --project-dir flag
+// Parse flags
+function hasFlag(name: string): boolean {
+  return args.includes(`--${name}`);
+}
+function getFlagValue(name: string): string | undefined {
+  const idx = args.indexOf(`--${name}`);
+  return idx !== -1 && args[idx + 1] ? args[idx + 1] : undefined;
+}
+
 const projectDirIdx = args.indexOf("--project-dir");
 let targetDir: string;
 let sessionId: string | undefined;
 
+const flagNames = new Set(["project-dir", "refine", "sample", "no-cache"]);
+
 if (projectDirIdx !== -1 && args[projectDirIdx + 1]) {
   targetDir = args[projectDirIdx + 1];
-  // Session ID is any remaining arg that isn't the flag or its value
-  sessionId = args.find((a, i) => i !== 0 && i !== projectDirIdx && i !== projectDirIdx + 1);
+  sessionId = args.find((a, i) => {
+    if (i === 0) return false; // mode
+    if (a.startsWith("--")) return false;
+    // skip values of known flags
+    const prev = args[i - 1];
+    if (prev && prev.startsWith("--") && flagNames.has(prev.slice(2))) return false;
+    return true;
+  });
 } else {
   targetDir = process.cwd();
   sessionId = args[1];
 }
+
+const sampleRate = getFlagValue("sample");
 
 // Determine project slug from target directory
 const slug = targetDir.replace(/\//g, "-");
@@ -435,6 +572,9 @@ const config: PipelineConfig = {
   session_id: sessionId,
   max_counterfactual_episodes: 10,
   model: "claude-sonnet-4-20250514",
+  refine: hasFlag("refine"),
+  sample_rate: sampleRate ? parseFloat(sampleRate) : 1,
+  reuse_checkpoints: !hasFlag("no-cache"),
 };
 
 async function main() {

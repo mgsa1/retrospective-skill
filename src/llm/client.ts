@@ -59,14 +59,15 @@ function sleep(ms: number): Promise<void> {
 export async function llmJsonCall<T>(
   systemPrompt: string,
   userPrompt: string,
-  model: string
+  model: string,
+  maxTokens: number = 4096
 ): Promise<T> {
   const anthropic = getClient();
 
   const response = await callWithRetry(() =>
     anthropic.messages.create({
       model,
-      max_tokens: 8192,
+      max_tokens: maxTokens,
       system: [
         {
           type: "text",
@@ -95,14 +96,15 @@ export async function llmJsonCall<T>(
 export async function llmTextCall(
   systemPrompt: string,
   userPrompt: string,
-  model: string
+  model: string,
+  maxTokens: number = 4096
 ): Promise<string> {
   const anthropic = getClient();
 
   const response = await callWithRetry(() =>
     anthropic.messages.create({
       model,
-      max_tokens: 8192,
+      max_tokens: maxTokens,
       system: [
         {
           type: "text",

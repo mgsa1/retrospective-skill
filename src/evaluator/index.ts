@@ -248,6 +248,126 @@ ${projectContext.recent_git_log}
   return sections.length > 0 ? "\n" + sections.join("\n\n") + "\n" : "";
 }
 
+/**
+ * Evaluate multiple small episodes in a single API call.
+ * Reduces per-call overhead by amortizing system prompt + project context.
+ * Only suitable for episodes with ≤5 messages each.
+ */
+export async function evaluateEpisodeBatch(
+  episodes: Episode[],
+  model: string,
+  options: {
+    projectContext?: ProjectContext;
+    hookEvents?: Map<string, HookEvent[]>;
+  } = {}
+): Promise<EpisodeEvaluation[]> {
+  const { projectContext, hookEvents } = options;
+
+  const projectSection = buildProjectContextSection(projectContext);
+
+  // Build combined prompt for all episodes in the batch
+  const episodeBlocks = episodes.map((episode) => {
+    const content = formatEpisodeForLLM(episode);
+    const hooks = hookEvents?.get(episode.conversation_id) ?? [];
+    const metadata = buildMetadataSection(episode, hooks);
+
+    return `=== EPISODE: ${episode.id} ===
+Heuristic flags: ${episode.heuristic_flags.join(", ") || "none"}
+Retry count: ${episode.retry_count}
+Has errors: ${episode.has_errors}
+Tools used: ${episode.tool_calls.join(", ") || "none"}
+Messages: ${episode.messages.length}
+${metadata}
+--- CONVERSATION ---
+${content}
+--- END CONVERSATION ---`;
+  }).join("\n\n");
+
+  const batchSystemPrompt = EVALUATION_SYSTEM_PROMPT + `
+
+IMPORTANT: You are evaluating ${episodes.length} episodes in a single batch.
+Respond with a JSON array containing one evaluation object per episode, in the same order.
+Each object must match the schema above. Wrap the array in a top-level object: {"evaluations": [...]}`;
+
+  const userPrompt = `Analyze these ${episodes.length} episodes from developer-AI coding sessions.
+${projectSection}
+${episodeBlocks}
+
+Evaluate each episode and provide your analysis as JSON: {"evaluations": [<one object per episode>]}`;
+
+  const batchResult = await llmJsonCall<{
+    evaluations: Array<{
+      inferred_task: string;
+      required_context: string[];
+      available_context: string[];
+      missing_context: string[];
+      likely_failure_mode: string;
+      better_prompt: string;
+      workflow_suggestion: string;
+      context_gaps: EpisodeEvaluation["context_gaps"];
+      observations: EpisodeEvaluation["observations"];
+      outcome_quality: number;
+      repair_quality: number;
+      context_completeness: number;
+    }>;
+  }>(batchSystemPrompt, userPrompt, model, 4096 * episodes.length);
+
+  // Map results back to episodes
+  return episodes.map((episode, i) => {
+    const result = batchResult.evaluations[i];
+    const infoGain = analyzeInformationGain(episode);
+
+    if (!result) {
+      // Fallback for missing results in batch
+      return {
+        episode_id: episode.id,
+        conversation_id: episode.conversation_id,
+        inferred_task: episode.inferred_task,
+        required_context: [],
+        available_context: [],
+        missing_context: [],
+        likely_failure_mode: "Batch evaluation failed to return result for this episode",
+        better_prompt: "",
+        workflow_suggestion: "",
+        context_gaps: [],
+        observations: [],
+        outcome_quality: 3,
+        retry_count: episode.retry_count,
+        repair_quality: 3,
+        context_completeness: 0.5,
+        information_gain_sequence: infoGain.sequence,
+        zero_info_retry_count: infoGain.zeroInfoCount,
+      };
+    }
+
+    return {
+      episode_id: episode.id,
+      conversation_id: episode.conversation_id,
+      inferred_task: result.inferred_task,
+      required_context: result.required_context,
+      available_context: result.available_context,
+      missing_context: result.missing_context,
+      likely_failure_mode: result.likely_failure_mode,
+      better_prompt: result.better_prompt,
+      workflow_suggestion: result.workflow_suggestion,
+      context_gaps: result.context_gaps,
+      observations: result.observations,
+      outcome_quality: clamp(result.outcome_quality, 1, 5),
+      retry_count: episode.retry_count,
+      repair_quality: clamp(result.repair_quality, 1, 5),
+      context_completeness: clamp(result.context_completeness, 0, 1),
+      information_gain_sequence: infoGain.sequence,
+      zero_info_retry_count: infoGain.zeroInfoCount,
+    };
+  });
+}
+
+/** Maximum messages per episode for batching eligibility */
+export const BATCH_MAX_MESSAGES = 5;
+
+/** Maximum episodes per batch */
+export const BATCH_SIZE = 4;
+
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }

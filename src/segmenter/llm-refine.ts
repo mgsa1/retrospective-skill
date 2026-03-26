@@ -78,7 +78,8 @@ Should this episode's boundaries be adjusted?`;
           return await llmJsonCall<RefinementResult>(
             REFINEMENT_SYSTEM_PROMPT,
             userPrompt,
-            model
+            model,
+            1024 // refinement responses are small JSON
           );
         } catch {
           return null;
