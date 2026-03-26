@@ -17,31 +17,80 @@ where workflows broke down and produce actionable improvement reports.
 
 ## Instructions
 
-When this skill is invoked, run the retrospective analysis pipeline:
+When this skill is invoked, run the retrospective analysis pipeline as a **background
+process** and poll for completion. The pipeline can run for several minutes on large
+projects — never run it as a blocking Bash call.
 
-1. Determine the project slug and directories:
-   - Project dir: `~/.claude/projects/{slug}/` where slug is the cwd with `/` replaced by `-`
-   - Output dir: `~/.claude/projects/{slug}/retrospective/reports/`
+### Step 1: Determine paths
 
-2. Capture the current working directory, then run the pipeline:
-   ```bash
-   PROJECT_DIR="$(pwd)" && cd /Users/mgsa/Code/post-mortem-evals && node dist/index.js {mode} --project-dir "$PROJECT_DIR" {session_id?}
-   ```
-   Where `{mode}` is one of: `full`, `session`, `last`
-   And `{session_id}` is optional (only for `session` mode)
+```
+PROJECT_DIR = the current working directory (capture BEFORE any cd)
+SLUG = PROJECT_DIR with / replaced by -
+OUTPUT_DIR = ~/.claude/projects/{SLUG}/retrospective/reports/
+STATUS_FILE = {OUTPUT_DIR}/pipeline.status.json
+PID_FILE = {OUTPUT_DIR}/pipeline.pid
+REPORT_FILE = {OUTPUT_DIR}/retrospective-report.md
+```
 
-   The `--project-dir` flag tells the tool which project to analyze. It must be
-   captured BEFORE the `cd` so it reflects the user's actual working directory.
+### Step 2: Check for existing run
 
-3. If the project hasn't been built yet, build first:
-   ```bash
-   cd /Users/mgsa/Code/post-mortem-evals && npm run build
-   ```
+Read the PID file at `{OUTPUT_DIR}/pipeline.pid`. If it exists:
+1. Check if the process is still alive: `kill -0 {pid} 2>/dev/null`
+2. If alive: tell the user a pipeline is already running and show current status
+   from `pipeline.status.json`. Do NOT start another.
+3. If dead: the PID file is stale. Continue to step 3.
 
-4. After the pipeline completes, read and present the report from the output directory.
+Also check `pipeline.status.json` — if state is `"complete"` and the user hasn't
+explicitly asked to re-run, ask if they want to view the existing report or re-analyze.
 
-5. If calibration candidates are suggested, mention them to the user and explain
-   they can improve accuracy by hand-labeling those episodes in `calibration.json`.
+### Step 3: Build if needed
+
+```bash
+cd /Users/mgsa/Code/post-mortem-evals && npm run build
+```
+
+### Step 4: Launch pipeline in background
+
+Run this command using **`run_in_background: true`** on the Bash tool:
+
+```bash
+cd /Users/mgsa/Code/post-mortem-evals && node dist/index.js {mode} --project-dir "{PROJECT_DIR}" 2>&1
+```
+
+Where `{mode}` is one of: `full`, `session`, `last`.
+
+Tell the user the pipeline has started and you'll monitor progress.
+
+### Step 5: Poll for completion
+
+Read `{STATUS_FILE}` every 30 seconds to check progress. Report status updates to
+the user as they change (e.g. "Refining 45 episodes...", "Evaluating 12/45 episodes...").
+
+The status file contains:
+```json
+{
+  "state": "running|complete|failed|interrupted",
+  "step": "loading|segmenting|refining|evaluating|aggregating|reporting|done",
+  "progress": "human-readable progress string",
+  "pid": 12345,
+  "report_path": "/path/to/report.md"
+}
+```
+
+Stop polling when `state` is `complete`, `failed`, or `interrupted`.
+
+### Step 6: Present results
+
+- **If complete**: Read and present the report from `{REPORT_FILE}`.
+- **If failed**: Show the error from the status file. Check if checkpoints exist in
+  `{OUTPUT_DIR}/checkpoints/` — if so, tell the user partial results were saved.
+- **If interrupted**: Tell the user the pipeline was interrupted. Checkpoints for
+  completed episodes are preserved in `{OUTPUT_DIR}/checkpoints/`.
+
+### Step 7: Calibration
+
+If calibration candidates are suggested in the output, mention them to the user and
+explain they can improve accuracy by hand-labeling those episodes in `calibration.json`.
 
 ## Report Sections
 

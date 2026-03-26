@@ -1,2 +1,14 @@
 node_modules/
 dist/
+
+# Secrets
+.env
+.env.*
+*.key
+*.pem
+
+# OS
+.DS_Store
+
+# Analysis output (contains conversation data)
+retrospective/

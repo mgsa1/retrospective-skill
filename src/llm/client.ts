@@ -54,6 +54,7 @@ function sleep(ms: number): Promise<void> {
 
 /**
  * Make a structured LLM call that returns JSON.
+ * Uses prompt caching for system prompts to reduce latency and cost.
  */
 export async function llmJsonCall<T>(
   systemPrompt: string,
@@ -66,7 +67,13 @@ export async function llmJsonCall<T>(
     anthropic.messages.create({
       model,
       max_tokens: 8192,
-      system: systemPrompt,
+      system: [
+        {
+          type: "text",
+          text: systemPrompt,
+          cache_control: { type: "ephemeral" },
+        },
+      ],
       messages: [{ role: "user", content: userPrompt }],
     })
   );
@@ -83,6 +90,7 @@ export async function llmJsonCall<T>(
 
 /**
  * Make a plain text LLM call.
+ * Uses prompt caching for system prompts to reduce latency and cost.
  */
 export async function llmTextCall(
   systemPrompt: string,
@@ -95,7 +103,13 @@ export async function llmTextCall(
     anthropic.messages.create({
       model,
       max_tokens: 8192,
-      system: systemPrompt,
+      system: [
+        {
+          type: "text",
+          text: systemPrompt,
+          cache_control: { type: "ephemeral" },
+        },
+      ],
       messages: [{ role: "user", content: userPrompt }],
     })
   );

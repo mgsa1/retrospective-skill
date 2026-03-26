@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { writeFile, mkdir } from "node:fs/promises";
+import { writeFile, mkdir, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import type {
@@ -25,22 +25,137 @@ import {
   validateAgainstGroundTruth,
   suggestCalibrationCandidates,
 } from "./calibration/index.js";
+import pLimit from "p-limit";
+
+// --- Process lifecycle management ---
+
+interface PipelineStatus {
+  state: "running" | "complete" | "failed" | "interrupted";
+  step: string;
+  progress?: string;
+  pid: number;
+  started_at: string;
+  updated_at: string;
+  error?: string;
+  report_path?: string;
+}
+
+function statusPath(outputDir: string): string {
+  return join(outputDir, "pipeline.status.json");
+}
+
+function pidPath(outputDir: string): string {
+  return join(outputDir, "pipeline.pid");
+}
+
+async function writeStatus(outputDir: string, status: PipelineStatus): Promise<void> {
+  try {
+    await mkdir(outputDir, { recursive: true });
+    await writeFile(
+      statusPath(outputDir),
+      JSON.stringify({ ...status, updated_at: new Date().toISOString() }, null, 2),
+      "utf-8"
+    );
+  } catch {
+    // Status file is best-effort — don't crash the pipeline
+  }
+}
+
+async function writePidFile(outputDir: string): Promise<void> {
+  await mkdir(outputDir, { recursive: true });
+  await writeFile(pidPath(outputDir), String(process.pid), "utf-8");
+}
+
+async function cleanPidFile(outputDir: string): Promise<void> {
+  try {
+    await unlink(pidPath(outputDir));
+  } catch {
+    // Already gone — fine
+  }
+}
+
+/**
+ * Check if another pipeline instance is already running.
+ * Returns the PID if alive, null otherwise (cleans stale PID file).
+ */
+async function checkExistingProcess(outputDir: string): Promise<number | null> {
+  try {
+    const content = await readFile(pidPath(outputDir), "utf-8");
+    const pid = parseInt(content.trim(), 10);
+    if (isNaN(pid)) return null;
+
+    // Check if process is alive
+    try {
+      process.kill(pid, 0); // signal 0 = existence check, doesn't kill
+      return pid;
+    } catch {
+      // Process is dead — clean up stale PID file
+      await cleanPidFile(outputDir);
+      return null;
+    }
+  } catch {
+    return null; // No PID file
+  }
+}
+
+/**
+ * Install signal handlers for clean shutdown.
+ * On SIGTERM/SIGINT, writes interrupted status and exits.
+ */
+function installSignalHandlers(outputDir: string): void {
+  const handler = async (signal: string) => {
+    console.log(`\n⚠ Received ${signal}, shutting down gracefully...`);
+    await writeStatus(outputDir, {
+      state: "interrupted",
+      step: "shutdown",
+      progress: `Interrupted by ${signal}. Checkpoints preserved.`,
+      pid: process.pid,
+      started_at: "",
+      updated_at: new Date().toISOString(),
+    });
+    await cleanPidFile(outputDir);
+    process.exit(130);
+  };
+
+  process.on("SIGTERM", () => handler("SIGTERM"));
+  process.on("SIGINT", () => handler("SIGINT"));
+}
 
 /**
  * Main retrospective analysis pipeline.
  */
 export async function runPipeline(config: PipelineConfig): Promise<string> {
   const startTime = Date.now();
+  const startedAt = new Date().toISOString();
+
+  const updateStatus = (step: string, progress?: string) =>
+    writeStatus(config.output_dir, {
+      state: "running",
+      step,
+      progress,
+      pid: process.pid,
+      started_at: startedAt,
+      updated_at: "",
+    });
 
   console.log(`\n🔍 Retrospective Analysis — mode: ${config.mode}`);
   console.log(`   Project: ${config.project_slug}`);
   console.log(`   Directory: ${config.project_dir}\n`);
 
   // Step 1: Discover and load conversations
+  await updateStatus("loading", "Discovering conversations...");
   console.log("Step 1/6: Loading conversations...");
   const conversations = await loadConversations(config);
 
   if (conversations.length === 0) {
+    await writeStatus(config.output_dir, {
+      state: "complete",
+      step: "done",
+      progress: "No conversations found",
+      pid: process.pid,
+      started_at: startedAt,
+      updated_at: "",
+    });
     return "No conversations found to analyze.";
   }
   console.log(`  Found ${conversations.length} conversation(s)\n`);
@@ -54,6 +169,7 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
   console.log("");
 
   // Step 2: Episode segmentation (heuristic pass)
+  await updateStatus("segmenting", `Segmenting ${conversations.length} conversation(s)...`);
   console.log("Step 2/6: Segmenting episodes (heuristic)...");
   let allEpisodes: Episode[] = [];
   for (const conv of conversations) {
@@ -63,57 +179,72 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
   console.log(`  Identified ${allEpisodes.length} episode(s)\n`);
 
   // Step 3: Episode refinement (LLM pass)
+  await updateStatus("refining", `Refining ${allEpisodes.length} episode boundaries (LLM)...`);
   console.log("Step 3/6: Refining episode boundaries (LLM)...");
   allEpisodes = await refineEpisodeBoundaries(allEpisodes, config.model);
   console.log(`  Refined to ${allEpisodes.length} episode(s)\n`);
 
-  // Step 4: Per-episode evaluation
+  // Step 4: Per-episode evaluation (parallel, max 5 concurrent)
   console.log("Step 4/6: Evaluating episodes...");
-  const evaluations: EpisodeEvaluation[] = [];
+  const limit = pLimit(5);
   const counterfactualBudget = config.max_counterfactual_episodes;
-  let counterfactualsGenerated = 0;
 
-  for (let i = 0; i < allEpisodes.length; i++) {
-    const episode = allEpisodes[i];
-    console.log(
-      `  [${i + 1}/${allEpisodes.length}] ${episode.id}: ${episode.inferred_task.slice(0, 60)}`
-    );
+  // Pre-select which episodes get counterfactuals (prioritize high-retry/error episodes)
+  const counterfactualEpisodeIds = new Set(
+    allEpisodes
+      .filter((ep) => ep.retry_count >= 1 || ep.has_errors)
+      .slice(0, counterfactualBudget)
+      .map((ep) => ep.id)
+  );
 
-    const shouldCounterfactual =
-      counterfactualsGenerated < counterfactualBudget &&
-      (episode.retry_count >= 1 || episode.has_errors);
+  let completed = 0;
+  const evaluationResults = await Promise.all(
+    allEpisodes.map((episode, i) =>
+      limit(async (): Promise<EpisodeEvaluation | null> => {
+        const conv = conversations.find(
+          (c) => c.session_id === episode.conversation_id
+        );
+        const hookEvents = conv?.hook_events ?? [];
 
-    // Find hook events for this episode's conversation
-    const conv = conversations.find(
-      (c) => c.session_id === episode.conversation_id
-    );
-    const hookEvents = conv?.hook_events ?? [];
+        try {
+          const evaluation = await evaluateEpisode(
+            episode,
+            config.model,
+            {
+              generateCounterfactuals: counterfactualEpisodeIds.has(episode.id),
+              projectContext,
+              hookEvents,
+            }
+          );
 
-    try {
-      const evaluation = await evaluateEpisode(
-        episode,
-        config.model,
-        {
-          generateCounterfactuals: shouldCounterfactual,
-          projectContext,
-          hookEvents,
+          await checkpointEvaluation(config.output_dir, evaluation);
+
+          completed++;
+          await updateStatus("evaluating", `${completed}/${allEpisodes.length} episodes`);
+          console.log(
+            `  [${completed}/${allEpisodes.length}] ${episode.id}: ${episode.inferred_task.slice(0, 60)}`
+          );
+
+          return evaluation;
+        } catch (err) {
+          completed++;
+          await updateStatus("evaluating", `${completed}/${allEpisodes.length} episodes`);
+          console.error(`  ⚠ [${completed}/${allEpisodes.length}] Failed to evaluate ${episode.id}: ${err}`);
+          return null;
         }
-      );
-      evaluations.push(evaluation);
+      })
+    )
+  );
 
-      if (evaluation.counterfactual) counterfactualsGenerated++;
-
-      // Checkpoint: save evaluation to disk
-      await checkpointEvaluation(config.output_dir, evaluation);
-    } catch (err) {
-      console.error(`  ⚠ Failed to evaluate ${episode.id}: ${err}`);
-    }
-  }
+  const evaluations = evaluationResults.filter(
+    (e): e is EpisodeEvaluation => e !== null
+  );
   console.log(
     `  Evaluated ${evaluations.length}/${allEpisodes.length} episodes\n`
   );
 
   // Step 5: Aggregation
+  await updateStatus("aggregating", "Cross-episode pattern detection...");
   console.log("Step 5/6: Aggregating results...");
   const aggregated = aggregateResults(allEpisodes, evaluations);
   console.log(
@@ -121,6 +252,7 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
   );
 
   // Step 6: Report generation
+  await updateStatus("reporting", "Generating final report...");
   console.log("Step 6/6: Generating report...");
   const report = generateReport(aggregated, config.mode);
   const reportMd = renderReport(report);
@@ -157,6 +289,17 @@ export async function runPipeline(config: PipelineConfig): Promise<string> {
 
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
   console.log(`\n✅ Analysis complete in ${elapsed}s`);
+
+  // Write final complete status
+  await writeStatus(config.output_dir, {
+    state: "complete",
+    step: "done",
+    progress: `${evaluations.length} episodes evaluated in ${elapsed}s`,
+    pid: process.pid,
+    started_at: startedAt,
+    updated_at: "",
+    report_path: reportPath,
+  });
 
   return reportMd;
 }
@@ -240,7 +383,36 @@ const config: PipelineConfig = {
   model: "claude-sonnet-4-20250514",
 };
 
-runPipeline(config).catch((err) => {
-  console.error("Pipeline failed:", err);
-  process.exit(1);
-});
+async function main() {
+  // Check for already-running pipeline
+  const existingPid = await checkExistingProcess(outputDir);
+  if (existingPid) {
+    console.error(`⚠ Pipeline already running (PID ${existingPid}). Kill it first or wait for completion.`);
+    console.error(`  To force: kill ${existingPid}`);
+    process.exit(1);
+  }
+
+  // Write PID file and install signal handlers
+  await writePidFile(outputDir);
+  installSignalHandlers(outputDir);
+
+  try {
+    await runPipeline(config);
+  } catch (err) {
+    await writeStatus(outputDir, {
+      state: "failed",
+      step: "error",
+      progress: String(err),
+      error: String(err),
+      pid: process.pid,
+      started_at: new Date().toISOString(),
+      updated_at: "",
+    });
+    console.error("Pipeline failed:", err);
+    process.exit(1);
+  } finally {
+    await cleanPidFile(outputDir);
+  }
+}
+
+main();
